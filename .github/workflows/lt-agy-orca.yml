@@ -1,0 +1,32 @@
+name: lt agy orca
+on:
+  push:
+    branches: [lt_ci_agy_orca4]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - working-directory: server
+        run: go vet ./internal/node/ && GOOS=windows go vet ./internal/node/
+      - if: always()
+        working-directory: server
+        run: go test -race -count=8 -timeout=30m -v -run 'TestAgyStartsInOrca|TestAgyStartRoutes|TestAgyCompanion|TestAgyShellLauncher|LauncherCheck|LauncherPurpose' ./internal/node/ 2>&1 | grep -E '^(--- (PASS|FAIL)|    --- FAIL|ok|FAIL|panic|WARNING)|_test.go:' | sed 's/ ([0-9.]*s)//' | sort | uniq -c | cut -c1-500; exit ${PIPESTATUS[0]}
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 4}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - working-directory: server
+        run: |
+          export CI_BASE_SHA=$(git rev-parse HEAD~3)
+          go test -count=1 -timeout=80m ./internal/node/... ./internal/archguard/... 2>&1 | grep -v 'no test files' | tee out.txt; exit ${PIPESTATUS[0]}
