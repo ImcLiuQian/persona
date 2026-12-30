@@ -1,0 +1,45 @@
+name: lt agy orca
+on:
+  push:
+    branches: [lt_ci_agy_orca]
+permissions:
+  contents: read
+jobs:
+  focused:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - name: Vet
+        working-directory: server
+        run: go vet ./internal/node/ ./internal/node/agentexec/termhost/...
+      - name: Vet for Windows
+        if: always() && matrix.os == 'ubuntu-latest'
+        working-directory: server
+        run: GOOS=windows go vet ./internal/node/ ./internal/node/agentexec/termhost/...
+      - name: Focused tests with the race detector
+        if: always()
+        working-directory: server
+        run: go test -race -count=3 -timeout=30m -run 'Agy|Antigravity|Orca|WorkAgent|RuntimeStart' ./internal/node/ ./internal/node/agentexec/termhost/...
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - name: All node tests
+        working-directory: server
+        run: go test -count=1 -timeout=80m ./internal/node/... ./internal/archguard/... 2>&1 | grep -v 'no test files' | tee out.txt; exit ${PIPESTATUS[0]}
+      - name: Failures
+        if: always()
+        working-directory: server
+        run: grep -E '^\s*--- FAIL|^FAIL|panic:' out.txt | head -80
