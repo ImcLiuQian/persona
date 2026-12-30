@@ -1,0 +1,49 @@
+name: lt agy orca
+on:
+  push:
+    branches: [lt_ci_agy_orca7]
+permissions:
+  contents: read
+jobs:
+  part:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: broad, count: 5, run: 'TestAgyStartsInOrca|TestAgyStartRoutes|TestAgyCompanion|TestAgyShellLauncher|LauncherCheck|LauncherPurpose'}
+          - {name: file, count: 10, run: 'TestAgyStartsInOrca|TestAgyStartRoutes|TestAgyCompanionHostAway|TestAgyShellLauncher'}
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - working-directory: server
+        run: |
+          go test -race -count=${{ matrix.count }} -timeout=25m -v -run '${{ matrix.run }}' ./internal/node/ > /tmp/o.txt 2>&1 || true
+          grep -E '^--- |wrapper was not|DATA RACE|^panic|^FAIL|^ok' /tmp/o.txt | sed 's/ ([0-9.]*s)//' | sort | uniq -c | grep -E 'FAIL|not disc|RACE|panic|ok |StartsInOrca|ShellLauncher|RoutesHerdr|LauncherCheck'
+          grep -A3 -E '^ +--- FAIL' /tmp/o.txt | cut -c1-400 | head -30
+  vet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - working-directory: server
+        run: go vet ./internal/node/ && GOOS=windows go vet ./internal/node/ && echo VET OK
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 4}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - working-directory: server
+        run: |
+          export CI_BASE_SHA=$(git rev-parse HEAD~3)
+          go test -count=1 -timeout=80m ./internal/node/... ./internal/archguard/... 2>&1 | grep -v 'no test files' | tee out.txt; exit ${PIPESTATUS[0]}
