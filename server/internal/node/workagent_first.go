@@ -66,7 +66,7 @@ type workFirst int
 
 const (
 	workFirstUnseen     workFirst = iota // not taken by the deadline, the agent idle at its last look
-	workFirstTaken                       // working, blocked, done, or an agy conversation reported
+	workFirstTaken                       // working, blocked, done (except Orca agy, where idle reads done), or an agy conversation reported
 	workFirstUnsure                      // not taken, and the agent not provably idle (unknown status, read failed)
 	workFirstGone                        // the agent left the pane, or another one took it
 	workFirstIneligible                  // agy rejected access after the first submission
@@ -187,6 +187,14 @@ func lostWorkDialog() string {
 
 // workFirstSeen looks at the agent in pane every workFirstPoll for workFirstWait, until it is seen taking the message.
 func (n *Node) workFirstSeen(ctx context.Context, pane, kind string) workFirst {
+	// Orca's fallback terminal.agentStatus maps an idle agy to done (orcahost/host.go), so done there is not proof
+	// the message was taken and counts as idle for retrying a dropped first message (#11345).
+	doneIsIdle := false
+	if kind == agyAgent {
+		if h, _, err := n.paneHost(pane); err == nil {
+			doneIsIdle = h.Kind() == host.Orca
+		}
+	}
 	deadline := time.Now().Add(workFirstWait)
 	for {
 		select {
@@ -204,13 +212,13 @@ func (n *Node) workFirstSeen(ctx context.Context, pane, kind string) workFirst {
 		case a.Agent != kind:
 			return workFirstGone
 		case a.AgentStatus == proto.StatusWorking || a.AgentStatus == proto.StatusBlocked ||
-			a.AgentStatus == proto.StatusDone || n.agyReported(*a) != "":
+			(!doneIsIdle && a.AgentStatus == proto.StatusDone) || n.agyReported(*a) != "":
 			return workFirstTaken
 		default:
 			if kind == agyAgent && n.agyPaneIneligible(ctx, pane) {
 				return workFirstIneligible
 			}
-			idle = a.AgentStatus == proto.StatusIdle
+			idle = a.AgentStatus == proto.StatusIdle || (doneIsIdle && a.AgentStatus == proto.StatusDone)
 		}
 		if time.Now().After(deadline) {
 			if idle {

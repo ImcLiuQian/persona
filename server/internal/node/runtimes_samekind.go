@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -109,17 +110,31 @@ func (n *Node) startRuntimeIn(ctx context.Context, name string) (*runtimeConn, s
 	return h, model
 }
 
-// usesAgyPane keeps explicitly targeted herdr starts in their pane. With herdr as the default, a
-// discovered agy CLI also takes precedence over the builtin companion for Agent starts and model
-// discovery, while a launcher owned exclusively by another connected runtime (e.g. a separate
-// desktop companion advertising its own launcher name) stays on that runtime unless the caller
-// explicitly targeted a terminal host or a matching shell/PATH launcher exists.
+// agyPaneEngine reports whether engine kind can host an Antigravity CLI pane on goos.
+// Orca's Windows process scan does not recognize agy, so Windows keeps Orca starts on the companion.
+func agyPaneEngine(kind, goos string) bool {
+	switch kind {
+	case proto.EngineHerdr, proto.EngineHerdrCore:
+		return true
+	case proto.EngineOrca:
+		return goos != "windows"
+	default:
+		return false
+	}
+}
+
+// usesAgyPane keeps explicitly targeted herdr, herdr-core, and (on Linux and macOS) Orca starts in
+// their pane. With one of them as the default, a discovered agy CLI also takes precedence over the
+// builtin companion for Agent starts and model discovery, while a launcher owned exclusively by
+// another connected runtime (e.g. a separate desktop companion advertising its own launcher name)
+// stays on that runtime unless the caller explicitly targeted a terminal host or a matching
+// shell/PATH launcher exists.
 func (n *Node) usesAgyPane(ctx context.Context, name, agentType string) bool {
 	if strings.HasPrefix(name, agyProfilePrefix) {
 		return false
 	}
 	kind := n.startKind(ctx)
-	if assistantLauncherPurpose(ctx) || (kind != proto.EngineHerdr && kind != proto.EngineHerdrCore) ||
+	if assistantLauncherPurpose(ctx) || !agyPaneEngine(kind, runtime.GOOS) ||
 		n.agentKindOf(name, agentType) != agyAgent {
 		return false
 	}

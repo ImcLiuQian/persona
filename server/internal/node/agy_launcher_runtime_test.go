@@ -6,14 +6,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -224,6 +229,245 @@ func TestAgyStartRoutesHerdrAndCompanion(t *testing.T) {
 			}
 			if len(f.trace("tab.create")) != 1 {
 				t.Fatal("companion start created a pane")
+			}
+		})
+	}
+}
+
+func TestAgyPaneEngine(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		goos string
+		want bool
+	}{
+		{proto.EngineHerdr, "linux", true},
+		{proto.EngineHerdr, "darwin", true},
+		{proto.EngineHerdr, "windows", true},
+		{proto.EngineHerdrCore, "linux", true},
+		{proto.EngineHerdrCore, "darwin", true},
+		{proto.EngineHerdrCore, "windows", true},
+		{proto.EngineOrca, "linux", true},
+		{proto.EngineOrca, "darwin", true},
+		{proto.EngineOrca, "windows", false},
+		{proto.HostAgy, "linux", false},
+		{proto.EnginePaseo, "linux", false},
+		{"", "linux", false},
+	} {
+		if got := agyPaneEngine(tc.kind, tc.goos); got != tc.want {
+			t.Errorf("agyPaneEngine(%q, %q) = %v, want %v", tc.kind, tc.goos, got, tc.want)
+		}
+	}
+}
+
+type agyOrcaFixture struct {
+	n         *Node
+	o         *orcarttest.Fake
+	companion *fakeRuntime
+	cwd       string
+	calls     string
+	dropFirst int
+
+	mu      sync.Mutex
+	typed   []string
+	pastes  int
+	submits int
+}
+
+// newAgyOrcaFixture wires an Orca node with a connected Antigravity companion and a fake terminal.send
+// handler that launches agy on the start line and, when prompt is non-empty, tracks its paste and submit.
+func newAgyOrcaFixture(t *testing.T, prompt string) *agyOrcaFixture {
+	t.Helper()
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
+	n, f, o, procs, home := orcaNode(t)
+	catalog, calls := fakeAgyModels(t, home)
+	writeFile(t, catalog, "local-model\tLocal Model\n")
+	cwd := mkdir(t, filepath.Join(home, "proj"))
+	o.SetWorktrees(orcarttest.Worktree("wt-proj", cwd, "refs/heads/main"))
+
+	fx := &agyOrcaFixture{n: n, o: o, cwd: cwd, calls: calls}
+	o.Handle("terminal.send", func(p map[string]any) any {
+		text, _ := p["text"].(string)
+		handle, _ := p["terminal"].(string)
+		trimmed := strings.TrimSuffix(text, "\r")
+		_, line, hasCD := strings.Cut(trimmed, " && ")
+		cmd, ok := startFileCommand(line)
+		if !ok && !hasCD {
+			cmd, ok = startFileCommand(trimmed)
+		}
+		if ok {
+			fx.mu.Lock()
+			fx.typed = append(fx.typed, cmd)
+			fx.mu.Unlock()
+			if pane := orcaFakePane(handle); pane != "" {
+				o.SetScreen(handle, agyIdleScreen)
+				o.SetAgentStatus(handle, true, "idle")
+				procs.set(pane, orca.NewProc(4747, agyAgent, cwd, time.Now(), ""))
+			}
+		} else if prompt != "" && strings.Contains(text, prompt) {
+			fx.mu.Lock()
+			fx.pastes++
+			fx.mu.Unlock()
+		} else if text == "\r" {
+			fx.mu.Lock()
+			afterPaste := fx.pastes > 0
+			taken := false
+			if afterPaste {
+				fx.submits++
+				taken = fx.submits > fx.dropFirst
+			}
+			fx.mu.Unlock()
+			if taken {
+				o.SetAgentStatus(handle, true, "working")
+				if pane := orcaFakePane(handle); pane != "" {
+					n.hookReport("orca:"+pane, "PreInvocation", agyTestID)
+				}
+			}
+		}
+		return map[string]any{"send": map[string]any{"handle": handle, "accepted": true, "bytesWritten": len(text)}}
+	})
+
+	n.logger = log.New(io.Discard, "", 0)
+	path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
+		t.Fatal(err)
+	}
+	hello := assistantRuntimeHello()
+	hello["runtime"], hello["agent"], hello["launcher"] = agyAgent, agyAgent, agyAgent
+	hello["launchers"] = []map[string]any{{"name": agyAgent, "agent": agyAgent, "models": []proto.AgentModel{{ID: "companion-model"}}}}
+	companion := dialRuntime(t, n, hello)
+	companion.mu.Lock()
+	companion.answer = func(method string, _ json.RawMessage) (any, error) {
+		if method == "session.start" {
+			return map[string]any{"session": proto.Session{SessionID: "agy-companion", Cwd: cwd, Status: proto.StatusIdle}}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	companion.mu.Unlock()
+	fx.companion = companion
+	return fx
+}
+
+func TestAgyStartRoutesOrcaAndCompanion(t *testing.T) {
+	skipPOSIXOnWindows(t, "Orca Antigravity CLI panes")
+	for _, tc := range []struct {
+		name, startHost, model, effort string
+	}{
+		{name: "explicit orca with companion", startHost: proto.EngineOrca, model: "example-low", effort: "low"},
+		{name: "default orca with companion", model: "example-medium", effort: "medium"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newAgyOrcaFixture(t, "")
+
+			models, err := nodeCall(t, fx.n, "launchers.models", map[string]any{"name": agyAgent, "host": tc.startHost})
+			if err != nil || !strings.Contains(string(models), "\"id\":\"local-model\"") {
+				t.Fatalf("orca catalog = %s, %v", models, err)
+			}
+			res, err := nodeCall(t, fx.n, "session.start", map[string]any{
+				"cwd": fx.cwd, "launcher": agyAgent, "host": tc.startHost,
+				"model": tc.model, "effort": tc.effort, "async": true,
+			})
+			var started struct{ Session proto.Session }
+			if err != nil || json.Unmarshal(res, &started) != nil || started.Session.PaneID != "orca:tab_1:leaf_1" {
+				t.Fatalf("orca session = %s, %v (orca calls %v)", res, err, fx.o.Trace())
+			}
+			if c := fx.o.Trace("terminal.create"); len(c) != 1 || !strings.Contains(c[0], `"worktree":"id:wt-proj"`) {
+				t.Fatalf("terminal.create = %v", c)
+			}
+			fx.mu.Lock()
+			gotTyped := append([]string(nil), fx.typed...)
+			fx.mu.Unlock()
+			wantCmd := "agy --model " + tc.model + " --effort " + tc.effort + " --dangerously-skip-permissions"
+			if len(gotTyped) != 1 || !strings.Contains(gotTyped[0], wantCmd) {
+				t.Fatalf("orca start command = %v, want containing %q", gotTyped, wantCmd)
+			}
+			if st, _ := fx.n.state.get(started.Session.SessionID); st.Model != tc.model || st.ModelEffort != tc.effort {
+				t.Fatalf("recorded model and effort = %q, %q", st.Model, st.ModelEffort)
+			}
+			if len(fx.companion.got("session.start")) != 0 {
+				t.Fatal("orca start was sent to the companion")
+			}
+
+			models, err = nodeCall(t, fx.n, "launchers.models", map[string]any{"name": agyAgent, "host": proto.HostAgy})
+			if err != nil || !strings.Contains(string(models), "\"id\":\"companion-model\"") {
+				t.Fatalf("terminal-less catalog = %s, %v", models, err)
+			}
+			res, err = nodeCall(t, fx.n, "session.start", map[string]any{
+				"cwd": fx.cwd, "launcher": agyAgent, "host": proto.HostAgy, "model": "companion-model", "effort": "high", "defer_mcp": true,
+			})
+			if err != nil || !strings.Contains(string(res), "agy-companion") {
+				t.Fatalf("terminal-less session = %s, %v", res, err)
+			}
+			var args runtimeStartParams
+			starts := fx.companion.got("session.start")
+			if len(starts) != 1 || json.Unmarshal(starts[0], &args) != nil || args.Model != "companion-model" || args.Effort != "high" || !args.DeferMCP {
+				t.Fatalf("companion start = %s", starts)
+			}
+			if got, err := os.ReadFile(fx.calls); err != nil || string(got) != "models\n" {
+				t.Fatalf("agy calls = %q, %v", got, err)
+			}
+			if len(fx.o.Trace("terminal.create")) != 1 {
+				t.Fatal("companion start created an Orca terminal")
+			}
+			if inv := fx.o.Invalid(); len(inv) != 0 {
+				t.Errorf("params Orca would refuse: %v", inv)
+			}
+		})
+	}
+}
+
+func TestAgyOrcaStartSendsFirstMessage(t *testing.T) {
+	skipPOSIXOnWindows(t, "Orca Antigravity CLI panes")
+	withWorkFirstWaits(t, 150*time.Millisecond)
+	for _, tc := range []struct {
+		name        string
+		dropFirst   int
+		wantPastes  int
+		wantSubmits int
+		wantLost    bool
+	}{
+		{name: "taken at once", dropFirst: 0, wantPastes: 1, wantSubmits: 1},
+		{name: "dropped while signing in", dropFirst: 1, wantPastes: 2, wantSubmits: 2},
+		{name: "every submit dropped", dropFirst: firstPromptTries + 1, wantPastes: firstPromptTries, wantSubmits: firstPromptTries, wantLost: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newAgyOrcaFixture(t, agyFirstMessage)
+			fx.dropFirst = tc.dropFirst
+
+			res, err := nodeCall(t, fx.n, "session.start", map[string]any{
+				"cwd":      fx.cwd,
+				"launcher": agyAgent,
+				"host":     "",
+				"prompt":   agyFirstMessage,
+			})
+			var started struct{ Session proto.Session }
+			if err != nil || json.Unmarshal(res, &started) != nil || started.Session.PaneID != "orca:tab_1:leaf_1" {
+				t.Fatalf("orca session = %s, %v (orca calls %v)", res, err, fx.o.Trace())
+			}
+
+			fx.n.firstWait.Wait()
+
+			fx.mu.Lock()
+			pastes, submits := fx.pastes, fx.submits
+			fx.mu.Unlock()
+			if pastes != tc.wantPastes || submits != tc.wantSubmits {
+				t.Fatalf("first message sends: pastes = %d, submits = %d, want %d and %d", pastes, submits, tc.wantPastes, tc.wantSubmits)
+			}
+			p, ok := fx.n.lostFirst.get(started.Session.SessionID)
+			if tc.wantLost {
+				wantWhy := fmt.Sprintf(lostTries, firstPromptTries)
+				if !ok || p.why != wantWhy {
+					t.Fatalf("lostFirst = %q (set %v), want %q", p.why, ok, wantWhy)
+				}
+			} else if ok {
+				t.Fatalf("first message marked lost: %q", p.why)
+			}
+			if starts := fx.companion.got("session.start"); len(starts) != 0 {
+				t.Fatalf("orca start was sent to the companion: %s", starts)
+			}
+			if inv := fx.o.Invalid(); len(inv) != 0 {
+				t.Errorf("params Orca would refuse: %v", inv)
 			}
 		})
 	}
