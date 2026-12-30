@@ -1,0 +1,29 @@
+name: lt agy orca
+on:
+  push:
+    branches: [lt_ci_agy_orca5]
+permissions:
+  contents: read
+jobs:
+  cmp:
+    strategy:
+      fail-fast: false
+      matrix:
+        back: ['3', '2', '1']
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 5}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - run: git checkout -q HEAD~${{ matrix.back }} && git log --oneline -1
+      - working-directory: server
+        run: |
+          go test -race -c -o /tmp/node.test ./internal/node/
+          cd internal/node
+          run() { echo "##### $1"; /tmp/node.test -test.count=$2 -test.timeout=20m -test.v -test.run "$3" > /tmp/o.txt 2>&1 || true; grep -E '^--- |wrapper was not' /tmp/o.txt | sed 's/ ([0-9.]*s)//' | sort | uniq -c | grep -E 'FAIL|not disc|StartsInOrca|ShellLauncher' ; grep -A70 -m2 'DATA RACE' /tmp/o.txt | cut -c1-200 | head -150; }
+          run broad 4 'TestAgyStartsInOrca|TestAgyStartRoutes|TestAgyCompanion|TestAgyShellLauncher|LauncherCheck|LauncherPurpose'
+          run file 6 'TestAgyStartsInOrca|TestAgyStartRoutes|TestAgyCompanionHostAway|TestAgyShellLauncher'
+          run companions 4 'TestAgyCompanion|TestAgyShellLauncher'
+          run alone 6 'TestAgyShellLauncher'
