@@ -1,0 +1,43 @@
+name: lt agy orca
+on:
+  push:
+    branches: [lt_ci_agy_orca2]
+permissions:
+  contents: read
+jobs:
+  focused:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - name: Vet
+        working-directory: server
+        run: go vet ./internal/node/ ./internal/node/agentexec/agy/panebind ./internal/node/agentexec/termhost/...
+      - name: Vet for Windows
+        if: always() && matrix.os == 'ubuntu-latest'
+        working-directory: server
+        run: GOOS=windows go vet ./internal/node/ ./internal/node/agentexec/agy/panebind ./internal/node/agentexec/termhost/...
+      - name: Changed tests with the race detector, repeated
+        if: always()
+        working-directory: server
+        run: go test -race -count=10 -timeout=30m -v -run 'TestAgyStartsInOrca|TestAgyStartRoutes|TestAgyCompanion(HostAway|PlanStart|BypassStart)|TestAgyShellLauncher|TestAgyRuntimeSessionSendForwardsMode|ImageOnlyPrompt|TestAgyDesktopStart|FirstMessage|RunsAgyPane|TookFirst|AgentOfCmdWithAgy' ./internal/node/ ./internal/node/agentexec/agy/panebind ./internal/node/agentexec/termhost ./internal/node/agentexec/termhost/orca 2>&1 | grep -E '^(---|    ---|ok|FAIL|panic|WARNING)|_test.go:' | sort | uniq -c | sort -rn | cut -c1-600 | head -150; exit ${PIPESTATUS[0]}
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 3}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - name: All node tests
+        working-directory: server
+        run: |
+          export CI_BASE_SHA=$(git rev-parse HEAD~2)
+          go test -count=1 -timeout=80m ./internal/node/... ./internal/archguard/... 2>&1 | grep -v 'no test files' | tee out.txt; exit ${PIPESTATUS[0]}
