@@ -1,0 +1,27 @@
+name: lt agy orca
+on:
+  push:
+    branches: [lt_ci_agy_orca11]
+permissions:
+  contents: read
+jobs:
+  focused:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ['HEAD~1', 'HEAD~1^2']
+        mode: ['race', 'plain']
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 3}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - run: git checkout -q '${{ matrix.ref }}' && git log -1 --oneline
+      - working-directory: server
+        run: |
+          if [ '${{ matrix.mode }}' = race ]; then F='-race -count=5'; else F='-count=20'; fi
+          go test $F -v -timeout=20m -run '^(TestAgyBridgeReclaimsTheCompanionAnEarlierNodeLeft|TestCodexClaimIsLoggedAndEndsWithAHelloWithoutClaims|TestAgyStartsInOrca|TestAgyShellLauncherUsesDefaultHostAndRefusesCompanion)$' ./internal/node/ > /tmp/o.txt 2>&1 || true
+          echo RESULT; grep -oE '^--- (PASS|FAIL): [A-Za-z]+|DATA RACE|^panic.*|^(ok|FAIL)\s.*' /tmp/o.txt | sort | uniq -c
+          echo DETAIL; grep -E '_test\.go:[0-9]+:' /tmp/o.txt | cut -c1-400 | sort | uniq -c | head -20
