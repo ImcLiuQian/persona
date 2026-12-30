@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -379,7 +380,7 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s.SessionID != remoteRaw || s.CodexRoute != codexRouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
+		if s.SessionID != remoteRaw || s.CodexRoute != codexdaemon.RouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
 			t.Fatalf("prepared readonly start fell back or misrouted: session=%+v argv=%q", s, ran)
 		}
 		starts := rf.sent("thread/start")
@@ -391,10 +392,10 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 		}
 		cfg, _ := starts[0]["config"].(map[string]any)
 		perms, _ := cfg["permissions"].(map[string]any)
-		prof, _ := perms[codexReadOnlyNetworkProfile].(map[string]any)
+		prof, _ := perms[codex.ReadOnlyNetworkProfile].(map[string]any)
 		netCfg, _ := prof["network"].(map[string]any)
 		if cfg["model_reasoning_effort"] != "low" || cfg["sandbox_mode"] != "read-only" ||
-			cfg["default_permissions"] != codexReadOnlyNetworkProfile ||
+			cfg["default_permissions"] != codex.ReadOnlyNetworkProfile ||
 			prof["extends"] != ":read-only" || netCfg["enabled"] != true {
 			t.Fatalf("thread/start config lost effort or readonly network profile: %v", cfg)
 		}

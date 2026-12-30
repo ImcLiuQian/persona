@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/agentdesc"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -47,14 +48,14 @@ func (n *Node) runtimeOfIn(ctx context.Context, name string) *runtimeConn {
 	if assistantLauncherPurpose(ctx) {
 		return n.assistantRuntime(name)
 	}
-	if name == agyAgent && n.startKind(ctx) == agyAgent {
+	if name == n.startKind(ctx) && companionAgent(name) {
 		runtimes := n.runtimes
 		if runtimes == nil {
 			return nil
 		}
 		runtimes.mu.Lock()
 		defer runtimes.mu.Unlock()
-		return runtimes.byRuntime(agyAgent)
+		return runtimes.byRuntime(name)
 	}
 	if h := n.exclusiveRuntime(ctx); h != nil {
 		if _, own := h.launcherNamed(name); own {
@@ -62,6 +63,13 @@ func (n *Node) runtimeOfIn(ctx context.Context, name string) *runtimeConn {
 		}
 	}
 	return n.runtimeOf(name)
+}
+
+// companionAgent: the node runs agent beside its terminal CLI, in a companion whose runtime id and start host are the
+// agent's name. Only a built-in agent has one: what a runtime says of itself does not count.
+func companionAgent(agent string) bool {
+	d, ok := agentdesc.DescriptorForFamily(agent)
+	return ok && string(d.Identity.Family) == agent && d.Dispatch.Companion
 }
 
 // agyRuntimeConnected: a start naming host agy has a companion to go to (runtimeOfIn's), a connected agy runtime.
@@ -104,23 +112,22 @@ func (n *Node) startRuntimeIn(ctx context.Context, name string) (*runtimeConn, s
 		}
 	}
 	h, model := n.startRuntime(name)
-	if n.startKind(ctx) == proto.HostAgy && h != nil && h.id() != agyRuntimeID && !h.agyCompanion() {
+	if kind := n.startKind(ctx); companionAgent(kind) && h != nil && h.id() != kind && h.traits().companionHost != kind {
 		return nil, ""
 	}
 	return h, model
 }
 
-// usesAgyPane keeps explicitly targeted herdr, herdr-core and (Unix) Orca starts in their pane.
-// With one as the default, a discovered agy CLI also takes precedence over the builtin companion
-// for Agent starts and model discovery, while a launcher owned exclusively by another connected
-// runtime (e.g. a separate desktop companion advertising its own launcher name) stays on that
-// runtime unless the caller explicitly targeted a terminal host or a matching shell/PATH launcher exists.
+// usesAgyPane keeps explicitly targeted herdr, herdr-core and (Unix) Orca starts in their pane. With one as the default,
+// a discovered agy CLI also takes precedence over the builtin companion for Agent starts and model discovery, while a
+// launcher owned exclusively by another connected runtime (e.g. a separate desktop companion's own name) stays on it
+// unless the caller explicitly targeted a terminal host or a matching shell/PATH launcher exists.
 func (n *Node) usesAgyPane(ctx context.Context, name, agentType string) bool {
 	if strings.HasPrefix(name, agyProfilePrefix) {
 		return false
 	}
-	kind := n.startKind(ctx)
-	if assistantLauncherPurpose(ctx) || !termhost.RunsAgyPane(kind) || n.agentKindOf(name, agentType) != agyAgent {
+	kind, agent := n.startKind(ctx), n.agentKindOf(name, agentType)
+	if assistantLauncherPurpose(ctx) || !termhost.RunsAgyPane(kind) || !companionAgent(agent) {
 		return false
 	}
 	if host, _ := ctx.Value(startHostKey{}).(string); host != "" {
@@ -133,11 +140,11 @@ func (n *Node) usesAgyPane(ctx context.Context, name, agentType string) bool {
 	if slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == name }) {
 		return true
 	}
-	if h := n.runtimeOf(name); h != nil && h.id() != agyAgent {
+	if h := n.runtimeOf(name); h != nil && h.id() != agent {
 		return false
 	}
 	return slices.ContainsFunc(list, func(l proto.Launcher) bool {
-		return l.Name == agyAgent && l.Agent == agyAgent
+		return l.Name == agent && l.Agent == agent
 	})
 }
 

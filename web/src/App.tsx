@@ -37,6 +37,8 @@ import { href, inWorkView, navigate, onLinkClick, type Route, routePath, stripEx
 import { useActiveSplitDrag } from "./lib/split-drag";
 import { agentChatKey, noteChatShown, personaChatKey } from "./lib/recent-chats";
 import { ago, sessionTitle, shortPath } from "./lib/format";
+import { conversationTitle } from "./lib/conversations";
+import { setCurrentNavTitle } from "./lib/nav-stack";
 import type { Session } from "./lib/types";
 import { useTabLookup } from "./lib/tab-lookup";
 import { ConnectionPill } from "./views/ConnectionPill";
@@ -52,7 +54,6 @@ import { formatDate, t } from "./i18n";
 import { Button, Collapse, cx, EASE, IconButton, Loading, PageLoading, Spinner, toast, Toasts } from "./ui/atoms";
 import { focusables, trapTabIn } from "./ui/overlay";
 import { Empty } from "./ui/Empty";
-import { AgentsPage } from "./views/AgentsPage";
 import { ChatView } from "./views/shell/chat/ChatView";
 import { preloadCloseout } from "./views/chat/closeout-chunks";
 import { PersonaAssistant } from "./views/shell/overlays/PersonaAssistant";
@@ -72,7 +73,6 @@ import { closePalette, openPalette, usePalette } from "./lib/palette-state";
 import { revealSidebar, sidebarRail, sidebarShown, useLayout } from "./lib/layout";
 import { useShellChromeMode } from "./lib/mac-chrome";
 import { useSidebarTransition, type MacContourDriver, type SidebarMode, preloadSidebarMotion } from "./lib/sidebar-transition";
-import { MacBayTools, MacMainContour } from "./views/shell/overlays/MacChrome";
 import { SIDEBAR_LABEL, useShortcuts } from "./lib/use-shortcuts";
 import { Sidebar, SidebarRail } from "./views/shell/navigation/Sidebar";
 import { startConversationWaitObserver } from "./views/use-conversation-subtask-status";
@@ -120,6 +120,9 @@ const Login = lazyPage(() => import("./views/Login").then((m) => m.Login));
 // (fetched when a pointer first comes onto the rail, which a peek has to rest on anyway; the idle tier has no room)
 const SidebarPeek: RootOverlay<"SidebarPeek"> = lazyPage(() => import("./views/shell/overlays/SidebarPeek").then((m) => m.default));
 const AgentsView = lazyPage(() => import("./views/agents/AgentsView").then((m) => m.AgentsView), { routes: ["agents"] });
+const AgentsPage = lazyPage(() => import("./views/AgentsPage").then((m) => m.AgentsPage), { routes: ["agent-list"] });
+const MacBayTools = lazyPage(() => import("./views/shell/overlays/MacChrome").then((m) => m.MacBayTools));
+const MacMainContour = lazyPage(() => import("./views/shell/overlays/MacChrome").then((m) => m.MacMainContour));
 const AgentArchives = lazyPage(() => import("./views/agents/AgentArchives").then((m) => m.AgentArchives), { routes: ["agent-archives"] });
 const CompareRuns = lazyPage(() => import("./views/CompareRuns").then((m) => m.CompareRuns), { routes: ["compare"] });
 const SplitStage: RootOverlay<"core/shell.split-stage"> = lazyPage(() => import("./views/shell/overlays/SplitStage").then((m) => m.SplitStage), { routes: ["split"] });
@@ -900,6 +903,14 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
     inWorkView(route) || route.name === "terminal" ? t("work-entry.title") : route.name === "shell" ? t("sidebar.nav_shell") : pane ? agentTitle || "Agent" : route.name === "persona" ? "Persona" : route.name === "persona-new" ? t("app.title_new_chat") : route.name === "history" ? t("app.title_history") : route.name === "module" ? moduleTitle(route) ?? t("app.title_home") : route.name === "track" ? trackTitle || t("app.title_space") : route.name === "track-new" ? t("app.title_new_space") : route.name === "profile" ? t("app.title_profile") : route.name === "inbox" ? t("app.title_inbox") : route.name === "messages" ? t("app.title_messages") : route.name === "starred" ? t("starred.title") : route.name === "published" ? t("sidebar.nav_published")
       : route.name === "request" ? t("app.title_request") : route.name === "routines" ? t("app.title_routines") : route.name === "kb" ? t("app.title_kb") : route.name === "workspace-board" ? t("app.title_workspace_board") : route.name === "todos" ? t("app.title_todos") : route.name === "tasks" ? t("sidebar.nav_tasks") : route.name === "machines" ? t("app.title_machines") : route.name === "machine" ? titleMachine || t("app.title_machines") : route.name === "space" ? onMachineTitle(homeSpace ? t("lib-terminals.my_terminals") : route.space, titleMachine) : route.name === "settings" || route.name === "lark-oauth" ? t("app.title_settings") : route.name === "authorize-browser" ? t("app.title_authorize_browser")
       : route.name === "agents" ? t("app.title_agents") : route.name === "agent-list" ? "Agents" : route.name === "agent-new" ? t("sidebar.new_agent") : route.name === "agent-archives" ? t("app.title_agent_archives") : route.name === "compare" ? t("app.title_compare_runs") : route.name === "split" ? t("app.title_split") : route.name === "extension" ? extensionTitle || t("app.title_extension") : route.name === "ext-terminal" ? route.target : route.name === "subscriptions" ? t("app.title_subscriptions") : route.name === "review-center" ? t("app.title_reviews") : route.name === "not-found" ? t("app.title_not_found") : t("app.title_home");
+  // The in-app Back / Forward tooltips name the page each entry goes to: the sidebar's name for the main chat and a
+  // conversation's own title, otherwise the page title the tab shows.
+  const personaSid = route.name === "persona" ? route.sid : undefined;
+  const personaConversation = useStore((s) => (personaSid ? s.assistant?.conversations.find((c) => c.session_id === personaSid) : undefined));
+  const navTitle = route.name === "persona"
+    ? (!personaSid || personaSid === personaMain ? t("sidebar.main_chat") : personaConversation ? conversationTitle(personaConversation) : title)
+    : title;
+  useEffect(() => { setCurrentNavTitle(navTitle); }, [navTitle]);
 
   // never reached the hub: say so with a way to try again, instead of pages loading forever (kept through a retry); the
   // Agents list reads the same flag, so the two always agree
@@ -1139,7 +1150,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
         onClick={close}
       />
       <main ref={setMainRef} inert={a11y.modal || narrowSidePanelModal || undefined} className="@container relative flex min-w-0 flex-1 flex-col">
-        {macChrome !== undefined && <MacMainContour mainEl={mainEl} bay={macBay} animating={macWindowed && sidebarAnimating} contourRef={contourDriverRef} />}
+        {macChrome !== undefined && <Suspense fallback={null}><MacMainContour mainEl={mainEl} bay={macBay} animating={macWindowed && sidebarAnimating} contourRef={contourDriverRef} /></Suspense>}
         {/* dropped after loading: which phase, and a click explains with "Retry now" (views/ConnectionPill.tsx). A strip
             over the page that pushes it down while it shows, never a layer over its header, its fields or its title
             (web usability audit item 87); its details open over the page. */}
@@ -1173,7 +1184,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
         {/* Settings › Advanced › Appearance › Phone navigation: Tab bar puts the four main places along the bottom (#16761) */}
         {narrow && phoneNav === "tabs" && <Suspense fallback={null}><PhoneTabBar route={route} /></Suspense>}
       </main>
-      {macBay && <MacBayTools bay={macBay} onSearch={() => openPalette("jump")} />}
+      {macBay && <Suspense fallback={null}><MacBayTools bay={macBay} onSearch={() => openPalette("jump")} /></Suspense>}
       {/* Shell owns the global mounts in DOM order. Anchored overlays stay with their triggers. */}
       <SidebarRowHoverHost />
       <SidePanelHost />

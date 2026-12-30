@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -20,7 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
-	"github.com/nwverse/persona/server/internal/noderunner"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
 
@@ -422,20 +423,25 @@ func (rh *RuntimeHost) agyConnected() bool {
 	return builtin != nil || external
 }
 
-// replaceLeftAgy stops each built-in companion an earlier node process left running in its runner without handing it
-// over (a node the hub starts over ssh never does: nodecmd), so the bridge supervises its own instead of yielding to
-// one nobody supervises, or refusing an outdated one every 30 seconds for good (#35545). One still at work, or not
-// back on runtime.sock within agyYieldGrace of began, is looked at again after the wait it returns (0: none left);
-// nothing is started beside it meanwhile. A companion this process supervises, or whose node process runs, stays.
+// A rollback can own the sockets without being able to offer a future
+// transfer. After generation adoption settles, check for a completed slot
+// transfer even when its original launcher is still draining. Ordinary
+// crash records keep their reconnect grace and busy-turn protection (#35545).
 func (rh *RuntimeHost) replaceLeftAgy(ctx context.Context, began time.Time) (wait time.Duration) {
 	for conv, rec := range readCompanionRecords(rh.dataDir, rh.logger.Printf) {
-		state, err := agy.DecodeCompanionState(rec.State)
-		var pid int // the node process that launched it, from its instance (runAgyBridge)
-		if _, err := fmt.Sscanf(state.Instance, "builtin-agy-%d-", &pid); err != nil {
-			pid = 0
+		if _, ours := liveCompanions.Load(conv); ours {
+			return agyBridgeProbeEvery
 		}
-		if _, ours := liveCompanions.Load(conv); ours || err != nil || pid <= 0 || pid == os.Getpid() || processAlive(pid, "") {
+		if rec.Slot != nil {
 			continue
+		}
+		state, err := agy.DecodeCompanionState(rec.State)
+		if err != nil {
+			continue
+		}
+		var pid int
+		if _, err := fmt.Sscanf(state.Instance, "builtin-agy-%d-", &pid); err == nil && pid > 0 && processAlive(pid, "") && !rec.Exited() {
+			return agyBridgeProbeEvery
 		}
 		var again time.Duration
 		if left, _ := rh.agyPeers(state.Instance); left != nil && left.agyBusy() {
@@ -443,21 +449,13 @@ func (rh *RuntimeHost) replaceLeftAgy(ctx context.Context, began time.Time) (wai
 		} else if left == nil {
 			again = agyYieldGrace - time.Since(began) // not back yet: it may be in the middle of a turn
 		}
-		if again > 0 {
-			if wait == 0 || again < wait {
-				wait = again
-			}
-			continue
+		if again > 0 && (wait == 0 || again < wait) {
+			wait = again
 		}
-		rctx, cancel := context.WithTimeout(ctx, reclaimRunnersWait)
-		result, err := noderunner.Reclaim(rctx, rh.dataDir, conv)
-		cancel()
-		if err == nil {
-			retireRunnerRecord(rh.dataDir, conv)
-		} else if rh.slotRelease != nil {
-			wait = agyBridgeProbeEvery
-		}
-		rh.logger.Printf("agy runtime: companion %s an earlier node process left: reclaim %s, err=%v", conv, result, err)
+	}
+	// Even without a receipt, reconcile runners and occupied endpoints before launch.
+	if wait == 0 && !rh.slotTransfer().AwaitRecovery(ctx, rh.recoverSlotAgy(ctx), rh.recoverSlotAgy) {
+		return agyBridgeProbeEvery
 	}
 	return wait
 }
@@ -490,6 +488,9 @@ func (rh *RuntimeHost) agyBridgeLoop(ctx context.Context, done chan struct{}, wa
 			case <-time.After(again):
 			}
 			continue
+		}
+		if ctx.Err() != nil || len(rh.agy().adopted) != 0 {
+			continue // consume the recovered companion before considering a launch
 		}
 		agyBin := findAgyExecutable()
 		if agyBin == "" || rh.agyConnected() {
@@ -810,6 +811,85 @@ func (rh *RuntimeHost) outdatedExternalAgy(hello runtimeHello) bool {
 		return false
 	}
 	rh.logger.Printf("agy runtime: preempting outdated external companion (hash %s) with builtin %s", hello.CompanionHash, builtinHash)
+	return true
+}
+
+// admit verifies the companion this node started, refuses an outdated external one (or only lets it fetch its update),
+// and has any other external one take over. What it verified stays with the connection until its next hello.
+func (b *agyBridge) admit(ctx context.Context, rh *RuntimeHost, h *runtimeConn, hello runtimeHello) (a companionAdmission, err error) {
+	builtin := false
+	a.registered = func() []string {
+		if builtin {
+			rh.noteAgyHello(hello.Instance)
+		}
+		local := !builtin && rh.localAgyAccount(h, hello)
+		h.mu.Lock()
+		h.builtinAgy, h.localAgy = builtin, local
+		h.mu.Unlock()
+		return nil
+	}
+	if h.isDaemon() || hello.Runtime != agyRuntimeID {
+		return a, nil
+	}
+	instance := rh.builtinAgyInstance()
+	builtin = instance != "" && hello.Instance == instance && h.startedAs(rh.builtinAgyPID())
+	if builtin {
+		a.replaces = func(old *runtimeConn, _ runtimeHello) bool {
+			old.mu.Lock()
+			previous := old.hello
+			old.mu.Unlock()
+			return previous.Instance != instance && !old.isDaemon() && rh.outdatedExternalAgy(previous)
+		}
+		return a, nil
+	}
+	if rh.autoCompanions || instance != "" {
+		if builtinHash := builtinAgyPackageHash(); runtimeextras.IsOutdatedExternalAgy(hello.CompanionHash, builtinHash) {
+			if hello.Package != nil && runtimeextras.CanSelfUpdateExternalAgy(hello.Package.Name, hello.Package.Hash, builtinHash, agyPackage) && h.grantUpdateOnly(hello) {
+				runtimeextras.LogRuntime(rh.logger.Printf, "update_only_accept", hello.Runtime, h.serial, hello.CompanionHash, nil)
+				a.updateOnly = true
+				return a, nil
+			}
+			runtimeextras.LogRuntime(rh.logger.Printf, "preempt_outdated", hello.Runtime, h.serial, hello.CompanionHash, nil)
+			return a, &rpc.Error{Code: "runtime_conflict", Message: "outdated external agy companion; builtin takes precedence"}
+		}
+	}
+	if instance != "" && hello.Instance != instance {
+		a.replaces = replacesInstance(instance)
+		err = a.takeOver(ctx, "agy", &b.takeover, func() (*runtimeConn, bool) { return rh.agyPeers(instance) }, cmp.Or(b.yieldGrace, agyYieldGrace), (*runtimeConn).waitAgyIdle)
+		a.yielded = nil // it has the same runtime id: registering h ends it
+	}
+	return a, err
+}
+
+// builtinCompanionLocked is the one word on whether h is the companion this node started, on which a guest's isolation,
+// an Inbox conversation and model.run rest: admit verified it, for this runtime id and on the socket. Callers hold h.mu.
+func (h *runtimeConn) builtinCompanionLocked() bool {
+	return h != nil && h.builtinAgy && h.daemon == "" && h.hello.Runtime == agyRuntimeID
+}
+
+// grantUpdateOnly lets a connection that is not registered yet fetch the update of hello's package.
+func (h *runtimeConn) grantUpdateOnly(hello runtimeHello) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.ready {
+		return false
+	}
+	h.updateOnly, h.updatePackage, h.updateRuntime = true, hello.Package.Name, hello.Runtime
+	return true
+}
+
+func (b *agyBridge) joined(rh *RuntimeHost, h *runtimeConn, hello runtimeHello) {
+	b.left(rh, h)
+	if r, ok := rh.current().(interface{ rememberAgyRoot(string) }); ok && !h.isDaemon() && !hello.Caps.RemoteAgent && hello.DataDir != "" && h.agent() == agyAgent {
+		r.rememberAgyRoot(hello.DataDir)
+	}
+}
+
+func (b *agyBridge) left(rh *RuntimeHost, h *runtimeConn) bool {
+	if h.id() != agyRuntimeID {
+		return false
+	}
+	rh.wakeAgyBridge()
 	return true
 }
 

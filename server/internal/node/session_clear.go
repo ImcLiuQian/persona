@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -85,7 +86,7 @@ func (n *Node) clearSession(ctx context.Context, id, title string) (devicewire.S
 			return result, refusal(screen.DialogOpen, "the Codex composer is not available", nil)
 		}
 		if s.Draft != "" {
-			return result, refusal(screen.InputDraft, codexDraftMessage(s.Draft), nil)
+			return result, refusal(screen.InputDraft, codexask.DraftMessage(s.Draft), nil)
 		}
 	} else if err := n.checkPaneFor(ctx, a.PaneID, engine, sendOpts{readBox: true}); err != nil {
 		return result, err
@@ -164,7 +165,7 @@ func (n *Node) planSessionClear(ctx context.Context, id, title, engine string, a
 	}
 	prev, _ := n.state.get(id)
 	p := &sessionClearLaunch{id: id, launcher: launcher, engine: engine, previous: prev, title: cmp.Or(title, prev.InheritedTitle)}
-	p.execution = n.ranExecution(id, prev)
+	p.execution = n.ranExecution(id, launchRestoreOf(prev))
 	p.execution.TaskInstructions = prev.TaskInstructions
 	switch engine {
 	case "claude":
@@ -357,7 +358,7 @@ func (n *Node) restartClearedSession(ctx context.Context, p *sessionClearLaunch,
 	}
 	if startErr != nil {
 		if freshID != "" {
-			n.state.setPane(freshID, "")
+			n.state.detachPane(freshID)
 		}
 		shells, dir, err = n.clearPaneFor(ctx, p.id, p.engine, a, h, ref)
 		if err == nil {
@@ -373,7 +374,7 @@ func (n *Node) restartClearedSession(ctx context.Context, p *sessionClearLaunch,
 		return "", refusal(proto.CodeClearFailed, "the fresh start failed and the previous session resumed in its terminal", nil)
 	}
 	if fresh.SessionID != p.id {
-		n.state.setPane(p.id, "")
+		n.state.detachPane(p.id)
 		if p.engine == "codex" {
 			n.forgetCodexJoin(p.id)
 			n.setCodexPending(p.id, nil)
@@ -383,11 +384,7 @@ func (n *Node) restartClearedSession(ctx context.Context, p *sessionClearLaunch,
 			n.markPersonaTab(ctx, launch, ref, fresh.SessionID)
 		}
 	} else {
-		n.state.update(p.id, func(st *sessionState) bool {
-			st.AutomaticCompacts, st.Compaction, st.IdleCompaction = nil, nil, nil
-			st.AgyIdleUncompactable, st.AgyIdleCompacted = nil, nil
-			return true
-		})
+		n.state.clearContext(p.id)
 		n.mu.Lock()
 		delete(n.modes, p.id)
 		n.mu.Unlock()
@@ -427,11 +424,11 @@ func (n *Node) restoreClearedSession(ctx context.Context, p *sessionClearLaunch,
 		}
 		_, err = n.startWorkAgentWithResume(ctx, launch, p.cwd, p.launcher, agyAgent, p.execution.Model,
 			p.execution.Effort, p.mode, "", a.WorkspaceID, "", p.agyConversation)
-		n.state.putBack(p.id, p.previous, p.previous.Launcher != "")
+		n.state.undoEngineSwitch(p.id, switchHandoff{record: p.previous}, p.previous.Launcher != "")
 		return err
 	default:
 		_, err := n.startOnce(ctx, p.cwd, p.launcher, "", p.id, a.WorkspaceID, p.mode, p.effort, "", "", p.engine, p.execution)
-		n.state.putBack(p.id, p.previous, p.previous.Launcher != "")
+		n.state.undoEngineSwitch(p.id, switchHandoff{record: p.previous}, p.previous.Launcher != "")
 		return err
 	}
 }

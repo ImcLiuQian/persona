@@ -740,11 +740,6 @@ type StoppedSettingsPort interface {
 	ModesOf(id string) (mode, effort string)
 	PickedModel(id string) string
 	NowNano() int64
-	// UpdateExisting applies patch to an existing record; reports whether the
-	// record was present and updated.
-	UpdateExisting(id string, patch StoppedSettingsPatch) bool
-	// CreateExternal creates the external-resume record carrying patch.
-	CreateExternal(id, cwd string, patch StoppedSettingsPatch)
 	SetRestartCleared(id string)
 	NoteModes(id, mode, effort string)
 	ClearMemoryModel(id string)
@@ -755,12 +750,17 @@ type StoppedSettingsPort interface {
 	Logf(format string, args ...any)
 }
 
+// StoppedChoices is the record store seam for SaveStoppedSettings.
+type StoppedChoices interface {
+	SaveStoppedChoice(id, cwd string, had bool, mode, prevMode, effort, requestedModel, storedModel string, modeAt int64) bool
+}
+
 // SaveStoppedSettings records permission_mode, model and/or effort picks on a
 // stopped Claude Code terminal session so they take effect on its next Resume
 // or send-triggered start. It is the port-driven body of the node's
 // saveStoppedClaudeSettings; the gate order and returned (saved, changed) are
 // unchanged.
-func SaveStoppedSettings(ctx context.Context, p StoppedSettingsPort, id, model, mode, effort string) (saved, changed bool, err error) {
+func SaveStoppedSettings(ctx context.Context, p StoppedSettingsPort, rows StoppedChoices, id, model, mode, effort string) (saved, changed bool, err error) {
 	model = strings.TrimSpace(model)
 	if !p.ValidID(id) || (model == "" && mode == "" && effort == "") || p.IsAssistantSession(id) || p.IsRuntimeAssistant(id) {
 		return false, false, nil
@@ -835,19 +835,21 @@ func SaveStoppedSettings(ctx context.Context, p StoppedSettingsPort, id, model, 
 	if picked := p.PickedModel(id); picked != "" {
 		prevModel = picked
 	}
-	patch := newStoppedSettingsPatch(mode, effort, model, storedModel, p.NowNano(), prevMode, prevEffort, prevModel)
-	if had {
-		if !p.UpdateExisting(id, patch) {
-			return false, false, nil
-		}
-	} else {
-		cwd := p.SessionCwd(id)
+	modeAt := p.NowNano()
+	changedAny := (mode != "" && mode != prevMode) ||
+		(effort != "" && effort != prevEffort) ||
+		(model != "" && storedModel != prevModel)
+	cwd := ""
+	if !had {
+		cwd = p.SessionCwd(id)
 		if cwd == "" {
 			if transcript := p.TranscriptPath(id); transcript != "" {
 				cwd = p.TranscriptCwd(transcript)
 			}
 		}
-		p.CreateExternal(id, cwd, patch)
+	}
+	if !rows.SaveStoppedChoice(id, cwd, had, mode, prevMode, effort, model, storedModel, modeAt) && had {
+		return false, false, nil
 	}
 	p.SetRestartCleared(id)
 	if mode != "" || effort != "" {
@@ -865,7 +867,6 @@ func SaveStoppedSettings(ctx context.Context, p StoppedSettingsPort, id, model, 
 	}
 	p.ForgetOfflineScan()
 	p.NotifySessions()
-	changedAny := patch.ChangedAny()
 	p.Logf("session %s: not running; recorded mode=%q effort=%q model=%q to apply on next start", id, mode, effort, model)
 	return true, changedAny, nil
 }
@@ -919,6 +920,12 @@ func (s RuntimeSession) GuestRoom() string { return s.guestRoom }
 // ModesGate is the read/validation/refusal projection side of a mode update:
 // session facts, origin/agent classification, the mode/effort validators and
 // the node's coded/i18n error projection.
+// guestRevoker is the state deletion entry mode escalation uses; the node
+// state owns the revocation tombstone and its ordering.
+type guestRevoker interface {
+	RevokeGuest(id, kind, cwd string)
+}
+
 // UpdatePorts is the port the mode-update engine runs against.
 type UpdatePorts interface {
 	AwaitStateLoaded(ctx context.Context) error
@@ -949,7 +956,6 @@ type UpdatePorts interface {
 	SetAutoDegraded(id string, degraded bool)
 	SetRuntimeModeAck(id string, handle any, mode string)
 	SetProcModelEffort(proc any, effort string, set bool)
-	RevokeGuest(id, kind string)
 	SessionProc(id string) any
 	ProcAlive(proc any) bool
 	ProcAgent(proc any) string
@@ -1010,7 +1016,7 @@ type UpdatePorts interface {
 // UpdateModes is the port-driven body of the node's updateModesWithInput. It
 // preserves the exact gate order, lock scope, call ordering and early returns;
 // every effect, lock and projection is supplied by ports.
-func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed *bool, appliedKind *string, queued any, p UpdatePorts) error {
+func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed *bool, appliedKind *string, queued any, p UpdatePorts, rows guestRevoker) error {
 	markChanged := func() {
 		if changed != nil {
 			*changed = true
@@ -1232,7 +1238,7 @@ func UpdateModes(ctx context.Context, id, mode, effort string, pending, changed 
 					}
 				}
 				if err == nil && isGuest && guestModeEscalation(permMode) {
-					p.RevokeGuest(id, guestKind)
+					rows.RevokeGuest(id, guestKind, "")
 					p.CloseUnattested(ctx, h, id)
 					return errors.New("guest runtime session escalated permission mode")
 				}

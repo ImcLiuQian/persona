@@ -30,6 +30,7 @@ import { useShortSettings } from "../../lib/looks";
 import { MANAGER_HEADER, otherManager, pinManagerAt, sameManager, useChosenManager, useShownManager } from "../../lib/manager-choice";
 import { useHasUnseenLabs } from "../../lib/labs-seen";
 import { href, navigate, subscribeRoute } from "../../lib/router";
+import { navStateForInPage } from "../../lib/nav-stack";
 import { useScrollMemory } from "../../lib/scroll-memory";
 import { composing } from "../../lib/send-history";
 import { isShortcutsHeld } from "../../lib/shortcuts";
@@ -55,7 +56,8 @@ import {
   type IntegrationsRoute,
 } from "../../lib/settings-href";
 import { useStore } from "../../lib/store";
-import { useManagerTaskContracts } from "../../lib/todos-split";
+import { useManagerTaskContractsReadOnly } from "../../lib/todos-split";
+import { watchRoster } from "../../lib/managers";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
 import { subscribeLocalUILab } from "../../lib/ui-lab-preferences";
 import { localUILabChoice } from "../../lib/labs-catalog";
@@ -153,15 +155,13 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     profile: Record<string, unknown>;
   } | null>(null);
   const hasInboxSources = useInboxSourcesShown() === true;
-  const taskContracts = useManagerTaskContracts(targetManager);
-  const taskWorkspace = taskContracts && moduleOn("task-workspace");
   const keepPanelOpen = useKeepPanelComposerOpen();
   const scrollMode = useSyncExternalStore(subscribeSettingsScrollMode, readSettingsScrollMode, () => false);
   const focusMode = useSyncExternalStore(subscribeSettingsFocusMode, readSettingsFocusMode, () => false);
 
   const [loc, setLoc] = useState(() => readLoc(restoredSettingsPage(location, picked)));
   useLayoutEffect(() => {
-    if (loc.restored) history.replaceState(loc.state, "", loc.restored);
+    if (loc.restored) history.replaceState(navStateForInPage(loc.state, loc.restored.href, false), "", loc.restored);
   }, [loc]);
   const queryParams = useMemo(() => new URLSearchParams(loc.search), [loc.search]);
   const linkedManager = queryParams.get("manager") ?? undefined;
@@ -178,15 +178,21 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   const [wideIntegrations, setWideIntegrations] = useState(false);
   const [spiedCategory, setSpiedCategory] = useState<V2CategoryId | null>(null);
   const [layoutReturn, setLayoutReturn] = useState<{ sourceLabel: string } | null>(null);
+  const integrationAddress = useMemo(
+    () => readIntegrationsAddress(loc.search, loc.path, loc.hash),
+    [loc.search, loc.path, loc.hash],
+  );
+  const addressUnavailable = integrationAddress?.route.view.kind === "unavailable";
+  const taskContracts = useManagerTaskContractsReadOnly(targetManager);
+  useEffect(() => {
+    if (!addressUnavailable) watchRoster();
+  }, [addressUnavailable]);
+  const taskWorkspace = taskContracts && moduleOn("task-workspace");
   const resolvedRoute = useMemo(() => {
     return resolveSettingsV2Route(new URL(loc.path + loc.search + loc.hash, "https://example.invalid"), {
       taskWorkspace,
     });
   }, [loc.path, loc.search, loc.hash, taskWorkspace]);
-  const integrationAddress = useMemo(
-    () => readIntegrationsAddress(loc.search, loc.path, loc.hash),
-    [loc.search, loc.path, loc.hash],
-  );
   const legacySub = resolvedRoute?.integrationSub;
   const integration = useMemo(() => integrationAddress?.route ??
     (legacySub ? decodeIntegrationsRoute("integrations", legacySub, queryParams) : undefined),
@@ -270,13 +276,13 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     previousPick.current = picked;
     if (integrationUnavailable) return;
     if (changed && routeCategory === "integrations") {
-      history.replaceState(categoryState(history.state), "", BASE + buildV2Href("integrations"));
+      history.replaceState(navStateForInPage(categoryState(history.state), BASE + buildV2Href("integrations"), false), "", BASE + buildV2Href("integrations"));
       setLoc(readLoc());
       return;
     }
     const redirect = integrationAddress && redirectIntegrationAddress(loc.search, loc.hash, loc.path, integrationAddress);
     if (redirect) {
-      history.replaceState(history.state, "", BASE + redirect);
+      history.replaceState(navStateForInPage(history.state, BASE + redirect, false), "", BASE + redirect);
       setLoc(readLoc());
       return;
     }
@@ -397,7 +403,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
         setSpiedCategory(cat);
         streamApiRef.current?.jumpTo(cat, opts?.anchor ? () => setLoc(readLoc()) : undefined);
       };
-      const nextState = categoryState(history.state);
+      const nextState = navStateForInPage(categoryState(history.state), fullTo, false);
       if (!navigateOverlay(fullTo, nextState, true, finish)) {
         history.replaceState(nextState, "", fullTo);
         finish();
@@ -407,8 +413,9 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
 
     const syncLoc = () => setLoc(readLoc());
     if (listed) {
-      if (!navigateOverlay(fullTo, { [FROM_LIST]: true }, false, syncLoc)) {
-        history.pushState({ [FROM_LIST]: true }, "", fullTo);
+      const nextState = navStateForInPage({ [FROM_LIST]: true }, fullTo, true);
+      if (!navigateOverlay(fullTo, nextState, false, syncLoc)) {
+        history.pushState(nextState, "", fullTo);
         syncLoc();
       }
     } else {
@@ -425,18 +432,19 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     const fullTo = BASE + to;
     const syncLoc = () => setLoc(readLoc());
     if (listed) {
-      if (!navigateOverlay(fullTo, { [FROM_LIST]: true }, false, syncLoc)) {
-        history.pushState({ [FROM_LIST]: true }, "", fullTo);
+      const nextState = navStateForInPage({ [FROM_LIST]: true }, fullTo, true);
+      if (!navigateOverlay(fullTo, nextState, false, syncLoc)) {
+        history.pushState(nextState, "", fullTo);
         syncLoc();
       }
     } else if (action === "push" && integration && !integrationUnavailable) {
-      const child = integrationChildState(history.state, integration);
+      const child = navStateForInPage(integrationChildState(history.state, integration), fullTo, true);
       if (!navigateOverlay(fullTo, child, false, syncLoc)) {
         history.pushState(child, "", fullTo);
         syncLoc();
       }
     } else {
-      const nextState = action === "replace" ? history.state : categoryState(history.state);
+      const nextState = navStateForInPage(action === "replace" ? history.state : categoryState(history.state), fullTo, false);
       if (!navigateOverlay(fullTo, nextState, true, syncLoc)) {
         history.replaceState(nextState, "", fullTo);
         syncLoc();
@@ -493,8 +501,9 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     if (steps) return backPastOverlays(steps);
     const fullTo = BASE + preserveSafeUi(href({ name: "settings" }), location);
     const syncLoc = () => setLoc(readLoc());
-    if (!navigateOverlay(fullTo, null, true, syncLoc)) {
-      history.replaceState(null, "", fullTo);
+    const nextState = navStateForInPage(null, fullTo, false);
+    if (!navigateOverlay(fullTo, nextState, true, syncLoc)) {
+      history.replaceState(nextState, "", fullTo);
       syncLoc();
     }
   };
@@ -774,7 +783,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     const keepAnchor = cat === routeCategory ? resolvedRoute?.anchor : undefined;
     const to = buildV2Href(cat, keepAnchor ? { anchor: keepAnchor } : undefined);
     if (stripBase(location.pathname) + location.search + location.hash !== to) {
-      history.replaceState(categoryState(history.state), "", BASE + to);
+      history.replaceState(navStateForInPage(categoryState(history.state), BASE + to, false), "", BASE + to);
       setLoc(readLoc());
     }
   };
