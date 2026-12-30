@@ -125,9 +125,7 @@ func TestAgyCommandOnPathUsesConnectedAssistantRuntime(t *testing.T) {
 func listenAgyRuntime(t *testing.T, n *Node, f *fakeHerdr) {
 	t.Helper()
 	n.logger = log.New(io.Discard, "", 0)
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	if _, err := listenNodeTestRuntime(ctx, n, filepath.Join(filepath.Dir(f.sock), "runtime.sock")); err != nil {
+	if _, err := listenNodeTestRuntime(t.Context(), n, filepath.Join(filepath.Dir(f.sock), "runtime.sock")); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -158,9 +156,7 @@ func mockAgyHerdrPane(f *fakeHerdr, home, match string) {
 	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
 	f.after(func(c herdrCall) {
 		if c.Method == "pane.send_input" && strings.Contains(c.String(), match) {
-			f.reply("session.snapshot", snapshot(nil, nil, []any{
-				agentOf(agyAgent, "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", home, agyAgent),
-			}, nil))
+			f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf(agyAgent, "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", home, agyAgent)}, nil))
 			f.setScreen("w1:p2", agyIdleScreen)
 		}
 	})
@@ -267,6 +263,7 @@ func TestAgyStartsInOrca(t *testing.T) {
 			t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
 			n, f, o, procs, home := orcaNode(t)
 			fakeAgyModels(t, home)
+			writeFile(t, filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "test-token")
 			cwd := mkdir(t, filepath.Join(home, "proj"))
 			o.SetWorktrees(orcarttest.Worktree("wt-proj", cwd, "refs/heads/main"))
 			var pastes, submits atomic.Int32
@@ -288,16 +285,16 @@ func TestAgyStartsInOrca(t *testing.T) {
 				}
 				return map[string]any{"send": map[string]any{"handle": handle, "accepted": true, "bytesWritten": len(text)}}
 			})
-			companion := dialAgyCompanion(t, n, f, cwd, nil)
-			start := func(host string) (json.RawMessage, error) {
-				raw, _ := json.Marshal(map[string]any{"cwd": cwd, "launcher": agyAgent, "host": host, "prompt": agyFirstMessage})
+			companion := dialAgyCompanion(t, n, f, cwd, map[string]any{"check": true})
+			call := func(method string, p map[string]any) (json.RawMessage, error) {
+				raw, _ := json.Marshal(p)
 				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 				defer cancel()
-				res, err := n.handle(ctx, "session.start", raw)
+				res, err := n.handle(ctx, method, raw)
 				b, _ := json.Marshal(res)
 				return b, err
 			}
-			res, err := start(tc.host)
+			res, err := call("session.start", map[string]any{"cwd": cwd, "launcher": agyAgent, "host": tc.host, "prompt": agyFirstMessage})
 			var started struct{ Session proto.Session }
 			if err != nil || json.Unmarshal(res, &started) != nil || started.Session.PaneID != "orca:tab_1:leaf_1" {
 				t.Fatalf("orca session = %s, %v (orca calls %v)", res, err, o.Trace())
@@ -315,11 +312,17 @@ func TestAgyStartsInOrca(t *testing.T) {
 			if starts := companion.got("session.start"); len(starts) != 0 {
 				t.Fatalf("orca start was sent to the companion: %s", starts)
 			}
-			if res, err := start(proto.HostAgy); err != nil || !strings.Contains(string(res), "agy-companion") {
-				t.Fatalf("companion session = %s, %v", res, err)
+			if res, err := call("session.start", map[string]any{"cwd": cwd, "launcher": agyAgent, "host": proto.HostAgy, "prompt": agyFirstMessage}); err != nil || !strings.Contains(string(res), "agy-companion") || len(o.Trace("terminal.create")) != 1 {
+				t.Fatalf("companion session = %s, %v (creates %v)", res, err, o.Trace("terminal.create"))
 			}
-			if len(o.Trace("terminal.create")) != 1 {
-				t.Fatal("companion start created a second Orca terminal")
+			var orcaCheck, compCheck proto.LauncherCheck
+			if res, err := call("launchers.check", map[string]any{"name": agyAgent, "host": tc.host}); err != nil || json.Unmarshal(res, &orcaCheck) != nil || orcaCheck.OK || orcaCheck.NotLoggedIn || orcaCheck.Agent != agyAgent || len(companion.got("launchers.check")) != 0 {
+				t.Fatalf("orca check = %s, %v (companion %s)", res, err, companion.got("launchers.check"))
+			}
+			// The shell check leaves a launcher scan running, which would reach the next test's home.
+			waitFor(t, "the launcher scan", func() bool { launcherCache.Lock(); defer launcherCache.Unlock(); return !launcherCache.fetching })
+			if res, err := call("launchers.check", map[string]any{"name": agyAgent, "host": proto.HostAgy}); err != nil || json.Unmarshal(res, &compCheck) != nil || !compCheck.OK || compCheck.Agent != agyAgent || len(companion.got("launchers.check")) != 1 {
+				t.Fatalf("companion check = %s, %v (companion %s)", res, err, companion.got("launchers.check"))
 			}
 		})
 	}
