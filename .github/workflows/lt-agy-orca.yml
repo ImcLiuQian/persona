@@ -1,0 +1,30 @@
+name: lt agy orca
+on:
+  push:
+    branches: [lt_ci_agy_orca3]
+permissions:
+  contents: read
+jobs:
+  load:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [head, base]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 3}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - if: matrix.ref == 'base'
+        run: git checkout -q HEAD~2
+      - name: Repeat under load
+        working-directory: server
+        run: |
+          go test -c -o /tmp/node.test ./internal/node/
+          for i in $(seq 12); do (while :; do :; done) & done
+          cd internal/node
+          /tmp/node.test -test.count=25 -test.timeout=30m -test.v -test.run '^(TestAgyStartRoutesHerdrAndCompanion|TestAgyStartsInOrca|TestAgyCompanionHostAwayIsRefused|TestAgyShellLauncherUsesDefaultHostAndRefusesCompanion)$' > /tmp/out.txt 2>&1 || true
+          grep -E '^--- ' /tmp/out.txt | sed 's/ (.*//' | sort | uniq -c
+          grep -E '_test.go:' /tmp/out.txt | cut -c1-200 | sort | uniq -c
