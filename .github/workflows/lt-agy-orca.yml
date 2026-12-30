@@ -1,0 +1,42 @@
+name: lt agy orca
+on:
+  push:
+    branches: [lt_ci_agy_orca10]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 3}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - run: git checkout -q HEAD~1
+      - working-directory: server
+        run: |
+          set -e
+          go vet ./internal/node/... ./internal/archguard/
+          GOOS=windows go vet ./internal/node/ ./internal/node/agentexec/...
+          go test -count=1 ./internal/node/agentexec/termhost/... ./internal/node/agentexec/agy/...
+          go test -race -count=5 -timeout=20m -run 'Agy|Launcher.*Check|SameKind' ./internal/node/ > /tmp/o.txt 2>&1 || true
+          grep -E '^ *--- FAIL|^ok|^FAIL|DATA RACE|^panic' /tmp/o.txt | sort | uniq -c
+  full:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ['HEAD~1', 'HEAD~1^2']
+        n: [1, 2]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false, fetch-depth: 3}
+      - uses: actions/setup-go@v5
+        with: {go-version-file: server/go.mod, cache-dependency-path: server/go.sum}
+      - run: git checkout -q '${{ matrix.ref }}' && git log -1 --oneline
+      - working-directory: server
+        run: |
+          go test -count=1 -timeout=30m ./internal/node/ ./internal/archguard/ > /tmp/o.txt 2>&1 || true
+          echo RESULT; grep -E '^ *--- FAIL|^ok|^FAIL|^panic' /tmp/o.txt | sort -u
